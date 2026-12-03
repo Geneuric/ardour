@@ -1,0 +1,47 @@
+name: Build Ardour 9.10
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-9-10:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Ardour 9.10
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: 9.10
+
+      - name: Install Build Dependencies
+        run: |
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update
+          sudo apt-get build-dep -y ardour
+          sudo apt-get install -y ccache libwebsockets-dev libhidapi-dev libusb-1.0-0-dev
+
+      - name: Configure Waf
+        run: |
+          ./waf configure \
+            --optimize \
+            --no-phone-home \
+            --ptformat \
+            --cxx17 \
+            --libjack=weak \
+            --with-backends=jack,alsa,pulseaudio,dummy
+
+      - name: Compile Ardour 9.10
+        run: ./waf -j$(nproc)
+
+      - name: Package Linux Installer
+        run: |
+          cd tools/linux_packaging
+          ./build --public --strip some
+          ./package --public --singlearch
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ardour-9.10-Linux-x86_64
+          path: tools/linux_packaging/Ardour-*.tar
