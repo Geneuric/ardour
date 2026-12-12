@@ -1,45 +1,79 @@
-name: Build Ardour 9.11 Windows x64 Installer
+name: Build Ardour Windows x64 Installer
 
 on:
   workflow_dispatch:
+    inputs:
+      ardour_ref:
+        description: 'Ardour Git tag, branch, or commit SHA to build'
+        required: true
+        default: '9.11'
+        type: string
+      enable_ccache:
+        description: 'Use ccache across workflow runs'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ardour-win64-${{ inputs.ardour_ref }}
+  cancel-in-progress: true
+
+env:
+  ARDOUR_REF: ${{ inputs.ardour_ref }}
 
 jobs:
   build-installer:
     runs-on: windows-latest
+    timeout-minutes: 90
     defaults:
       run:
         shell: msys2 {0}
 
     steps:
-      - name: Disable Defender Realtime Monitoring
+      - name: Optimize Windows Defender for Build Paths
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          Set-MpPreference -DisableRealtimeMonitoring $true
+          $ErrorActionPreference = 'Continue'
+          foreach ($dir in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, 'C:\msys64')) {
+            try { Add-MpPreference -ExclusionPath $dir -ErrorAction Stop }
+            catch { Write-Warning "Could not add Defender exclusion for ${dir}: $($_.Exception.Message)" }
+          }
+          try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop }
+          catch { Write-Warning "Could not disable Defender realtime monitoring (non-fatal): $($_.Exception.Message)" }
 
-      - name: Checkout Ardour 9.11
-        uses: actions/checkout@v4
+      - name: Checkout Ardour Source
+        uses: actions/checkout@v7
         with:
           repository: Ardour/ardour
-          ref: '9.11'
+          ref: ${{ env.ARDOUR_REF }}
           path: src
           fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
 
       - name: Setup MSYS2 UCRT64 Toolchain and Dependencies
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           update: true
           cache: true
           install: >-
-            git make pkgconf unzip
+            git
+            unzip
             mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-gettext-tools
+            mingw-w64-ucrt-x86_64-ccache
+            mingw-w64-ucrt-x86_64-ntldd
             mingw-w64-ucrt-x86_64-aubio
             mingw-w64-ucrt-x86_64-boost
             mingw-w64-ucrt-x86_64-cairomm
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-curl-winssl
             mingw-w64-ucrt-x86_64-fftw
             mingw-w64-ucrt-x86_64-gdk-pixbuf2
             mingw-w64-ucrt-x86_64-glib2
@@ -47,16 +81,16 @@ jobs:
             mingw-w64-ucrt-x86_64-hidapi
             mingw-w64-ucrt-x86_64-jack2
             mingw-w64-ucrt-x86_64-libarchive
+            mingw-w64-ucrt-x86_64-libjpeg-turbo
             mingw-w64-ucrt-x86_64-liblo
-            mingw-w64-ucrt-x86_64-lrdf
             mingw-w64-ucrt-x86_64-libsndfile
             mingw-w64-ucrt-x86_64-libusb
             mingw-w64-ucrt-x86_64-libwebsockets
             mingw-w64-ucrt-x86_64-libxml2
             mingw-w64-ucrt-x86_64-lilv
+            mingw-w64-ucrt-x86_64-lrdf
             mingw-w64-ucrt-x86_64-pangomm
             mingw-w64-ucrt-x86_64-portaudio
-            mingw-w64-ucrt-x86_64-raptor
             mingw-w64-ucrt-x86_64-rubberband
             mingw-w64-ucrt-x86_64-serd
             mingw-w64-ucrt-x86_64-sord
@@ -64,86 +98,270 @@ jobs:
             mingw-w64-ucrt-x86_64-taglib
             mingw-w64-ucrt-x86_64-vamp-plugin-sdk
 
-      - name: Configure Compile and Stage Ardour
+      - name: Restore ccache
+        if: inputs.enable_ccache
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-ucrt64-ardour-${{ env.ARDOUR_REF }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-ucrt64-ardour-${{ env.ARDOUR_REF }}-
+            ccache-ucrt64-ardour-
+
+      - name: Configure, Compile, Translate, and Stage Ardour
         working-directory: src
+        env:
+          ENABLE_CCACHE: ${{ inputs.enable_ccache }}
         run: |
           set -euo pipefail
+
           STAGE_DIR="$(cygpath -m "$GITHUB_WORKSPACE/stage")"
+          export PKG_CONFIG="/ucrt64/bin/pkg-config"
+          export WINRC="/ucrt64/bin/windres"
+
+          if [[ "$ENABLE_CCACHE" == "true" ]]; then
+            export CCACHE_DIR="$(cygpath -m "$GITHUB_WORKSPACE/.ccache")"
+            export CCACHE_MAXSIZE="1.5G"
+            export CCACHE_COMPRESS="1"
+            export CCACHE_SLOPPINESS="time_macros,include_file_mtime"
+            export PATH="/ucrt64/lib/ccache/bin:$PATH"
+            ccache --zero-stats
+          fi
+
+          # Preserve -mstackrealign (required for 3rd-party Windows VST2/VST3 ABI safety)
+          # Include raptor2 only if lrdf.pc does not already provide it
+          EXTRA_INC=""
+          if ! pkg-config --cflags lrdf | grep -q "raptor2"; then
+            EXTRA_INC=" -I/ucrt64/include/raptor2"
+          fi
+
+          CFLAGS="-mstackrealign${EXTRA_INC}" \
+          CXXFLAGS="-mstackrealign${EXTRA_INC}" \
           python3 ./waf configure \
             --prefix="$STAGE_DIR" \
             --dist-target=mingw \
+            --keepflags \
             --check-c-compiler=gcc \
             --check-cxx-compiler=g++ \
             --configdir=share \
             --with-backends=jack,portaudio,dummy \
-            --no-execstack \
             --no-dr-mingw \
             --optimize \
             --cxx17 \
             --ptformat
+
           python3 ./waf -j"$(nproc)"
+          python3 ./waf i18n
           python3 ./waf install
 
-      - name: Bundle Runtime Libraries and Assets
+          if [[ "$ENABLE_CCACHE" == "true" ]]; then
+            ccache --show-stats
+          fi
+
+      - name: Bundle Runtime Libraries, Assets, and Verify Closure
         id: bundle
         working-directory: src
         run: |
           set -euo pipefail
-          STAGE="$GITHUB_WORKSPACE/stage"
-          APP_LIB=$(find "$STAGE/lib" -maxdepth 1 -type d -name "ardour*" | head -n 1)
+          shopt -s nullglob
 
-          cp -f /ucrt64/bin/*.dll "$APP_LIB/"
-          mkdir -p "$APP_LIB/fst"
-          find build/libs/fst -name "*.exe" -exec cp -f {} "$APP_LIB/fst/" \; 2>/dev/null || true
+          STAGE="$(cygpath -u "$GITHUB_WORKSPACE/stage")"
+          UCRT_WIN="$(cygpath -m /ucrt64)"
+          UCRT_WIN_LOWER="${UCRT_WIN,,}"
 
-          mkdir -p "$STAGE/lib/gdk-pixbuf-2.0" "$STAGE/etc/fonts" "$STAGE/share/glib-2.0/schemas"
-          cp -r /ucrt64/lib/gdk-pixbuf-2.0/* "$STAGE/lib/gdk-pixbuf-2.0/" 2>/dev/null || true
-          cp -r /ucrt64/etc/fonts/* "$STAGE/etc/fonts/" 2>/dev/null || true
-          cp -r /ucrt64/share/glib-2.0/schemas/* "$STAGE/share/glib-2.0/schemas/" 2>/dev/null || true
+          # 1. Locate staged Ardour lib directory and main versioned executable
+          APP_LIB_MATCHES=("$STAGE"/lib/ardour*)
+          if [[ ${#APP_LIB_MATCHES[@]} -eq 0 ]]; then
+            echo "::error::Could not find staged lib/ardour* directory under $STAGE/lib"
+            exit 1
+          fi
+          APP_LIB="${APP_LIB_MATCHES[0]}"
 
-          EXE_NAME=$(basename "$(find "$APP_LIB" -maxdepth 1 -name "ardour-*.exe" | head -n 1)")
-          REL_LIB=$(basename "$APP_LIB")
+          EXE_MATCHES=("$APP_LIB"/ardour-[0-9]*.exe)
+          if [[ ${#EXE_MATCHES[@]} -eq 0 ]]; then
+            echo "::error::Could not find main Ardour executable (ardour-[0-9]*.exe) in $APP_LIB"
+            ls -la "$APP_LIB"
+            exit 1
+          fi
+          EXE_NAME="$(basename "${EXE_MATCHES[0]}")"
+          REL_LIB="$(basename "$APP_LIB")"
+          echo "Detected main executable: $REL_LIB/$EXE_NAME"
 
-          echo "exe_name=$EXE_NAME" >> "$GITHUB_OUTPUT"
-          echo "rel_lib=$REL_LIB" >> "$GITHUB_OUTPUT"
+          # 2. Ensure VST/FST scanners sit next to DLLs in $APP_LIB if not already installed
+          if [[ -d build/libs/fst ]]; then
+            while IFS= read -r -d '' scanner; do
+              base="$(basename "$scanner")"
+              if [[ ! -f "$APP_LIB/$base" ]]; then
+                cp -f "$scanner" "$APP_LIB/$base"
+              fi
+            done < <(find build/libs/fst -maxdepth 2 -type f -name '*.exe' -print0)
+          fi
+
+          # 3. Bundle GLib spawn helpers (required on Windows for VST scanning & subprocesses)
+          for helper in gspawn-win64-helper.exe gspawn-win64-helper-console.exe; do
+            if [[ -f "/ucrt64/bin/$helper" ]]; then
+              cp -f "/ucrt64/bin/$helper" "$APP_LIB/"
+            else
+              echo "::warning::GLib helper /ucrt64/bin/$helper not found"
+            fi
+          done
+
+          # 4. Stage gdk-pixbuf loaders, fontconfig, and compiled GLib schemas inside $APP_LIB
+          #    (GLib resolves its Win32 prefix to $APP_LIB because its last segment is ardour*, not bin/lib)
+          PIXBUF_ABI="$(basename "$(find /ucrt64/lib/gdk-pixbuf-2.0 -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)")"
+          PIXBUF_DST="$APP_LIB/lib/gdk-pixbuf-2.0/$PIXBUF_ABI"
+          mkdir -p "$PIXBUF_DST/loaders" "$APP_LIB/etc/fonts" "$STAGE/etc/fonts" "$APP_LIB/share/glib-2.0/schemas"
+
+          cp -f /ucrt64/lib/gdk-pixbuf-2.0/"$PIXBUF_ABI"/loaders/*.dll "$PIXBUF_DST/loaders/"
+          GDK_PIXBUF_MODULEDIR="/ucrt64/lib/gdk-pixbuf-2.0/$PIXBUF_ABI/loaders" \
+            /ucrt64/bin/gdk-pixbuf-query-loaders \
+            | sed -E 's#\\#/#g; s#"[^"]*/(lib/gdk-pixbuf-2\.0/[^"]+)"#"\1"#g' \
+            > "$PIXBUF_DST/loaders.cache"
+
+          cp -rf /ucrt64/etc/fonts/. "$APP_LIB/etc/fonts/"
+          cp -rf /ucrt64/etc/fonts/. "$STAGE/etc/fonts/"
+
+          cp -rf /ucrt64/share/glib-2.0/schemas/. "$APP_LIB/share/glib-2.0/schemas/"
+          /ucrt64/bin/glib-compile-schemas "$APP_LIB/share/glib-2.0/schemas"
+
+          # Bundle OpenSSL CA bundle as fallback for libwebsockets/OpenSSL consumers
+          if [[ -f /ucrt64/etc/ssl/certs/ca-bundle.crt ]]; then
+            mkdir -p "$APP_LIB/etc/ssl/certs"
+            cp -f /ucrt64/etc/ssl/certs/ca-bundle.crt "$APP_LIB/etc/ssl/certs/"
+          fi
+
+          # 5. Compute exact transitive UCRT64 DLL closure via ntldd across ALL staged binaries
+          mapfile -t STAGED_BINS < <(find "$STAGE" -type f \( -iname '*.exe' -o -iname '*.dll' \))
+          echo "Scanning ${#STAGED_BINS[@]} staged binaries for UCRT64 DLL dependencies..."
+
+          DLL_LIST="$(mktemp)"
+          PATH="$APP_LIB:/ucrt64/bin:$PATH" ntldd -R "${STAGED_BINS[@]}" 2>/dev/null \
+            | awk '/=>/ { sub(/^.*=>[ \t]+/, ""); sub(/[ \t]+\(0x.*$/, ""); print }' \
+            | tr '\\' '/' \
+            | while IFS= read -r dll_path; do
+                if [[ "${dll_path,,}" == "${UCRT_WIN_LOWER}/bin/"*.dll ]]; then
+                  echo "$dll_path"
+                fi
+              done \
+            | sort -fu > "$DLL_LIST"
+
+          COPIED_COUNT=0
+          while IFS= read -r dll_win; do
+            dll_posix="$(cygpath -u "$dll_win")"
+            if [[ -f "$dll_posix" ]]; then
+              cp -f "$dll_posix" "$APP_LIB/"
+              COPIED_COUNT=$((COPIED_COUNT + 1))
+            fi
+          done < "$DLL_LIST"
+          rm -f "$DLL_LIST"
+          echo "Bundled $COPIED_COUNT required UCRT64 runtime DLLs."
+
+          # 6. Strip unneeded symbols & clean any static/dev files
+          find "$STAGE" -type f \( -iname '*.a' -o -iname '*.la' \) -delete
+          find "$STAGE" -type f \( -iname '*.exe' -o -iname '*.dll' \) -exec strip --strip-unneeded {} + 2>/dev/null || true
+
+          # 7. Audit DLL closure WITHOUT /ucrt64/bin on PATH to catch missing DLLs in CI
+          WIN_SYS32="$(cygpath -u "$SYSTEMROOT/System32")"
+          MISSING_DLLS="$(
+            PATH="$APP_LIB:$WIN_SYS32" ntldd -R "$APP_LIB/$EXE_NAME" 2>/dev/null \
+              | grep -i 'not found' \
+              | grep -viE 'api-ms-win-|ext-ms-win-|libjack64\.dll' || true
+          )"
+          if [[ -n "$MISSING_DLLS" ]]; then
+            echo "::error::Unresolved DLL dependencies detected in $EXE_NAME:"
+            echo "$MISSING_DLLS"
+            exit 1
+          fi
+
+          {
+            echo "exe_name=$EXE_NAME"
+            echo "rel_lib=$REL_LIB"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build Windows Installer
+        id: installer
         shell: pwsh
+        env:
+          ARDOUR_VERSION: ${{ env.ARDOUR_REF }}
+          REL_LIB: ${{ steps.bundle.outputs.rel_lib }}
+          EXE_NAME: ${{ steps.bundle.outputs.exe_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $relLib = "${{ steps.bundle.outputs.rel_lib }}"
-          $exeName = "${{ steps.bundle.outputs.exe_name }}"
-          $iconFile = Get-ChildItem -Path "$env:GITHUB_WORKSPACE\src" -Filter "*.ico" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $version = $env:ARDOUR_VERSION
+          $safeVersion = ($version -replace '[^A-Za-z0-9._-]', '-')
+          $relLib = $env:REL_LIB
+          $exeName = $env:EXE_NAME
+
+          # Compute valid numeric X.Y.Z.W VersionInfoVersion for Windows PE metadata
+          $verNums = [regex]::Matches($version, '\d+') | ForEach-Object { [int]$_.Value }
+          while ($verNums.Count -lt 4) { $verNums += 0 }
+          $winVersion = ($verNums[0..3] -join '.')
+
+          # Prefer Ardour's official application icon before falling back
+          $preferredIcons = @(
+            "$env:GITHUB_WORKSPACE\src\gtk2_ardour\icons\ardour_icon_tango.ico",
+            "$env:GITHUB_WORKSPACE\src\tools\x-win\ardour.ico"
+          )
+          $iconFile = $preferredIcons | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iconFile) {
+            $iconFile = Get-ChildItem -Path "$env:GITHUB_WORKSPACE\src" -Filter "*ardour*.ico" -Recurse |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
           $iconDirective = if ($iconFile) { "SetupIconFile=$iconFile" } else { "" }
 
-          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-          if (-not $iscc) {
-            $iscc = @(
+          $licensePath = "$env:GITHUB_WORKSPACE\src\COPYING"
+          $licenseDirective = if (Test-Path $licensePath) { "LicenseFile=$licensePath" } else { "" }
+
+          function Find-ISCC {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+            if ($cmd) { return $cmd }
+            return @(
               "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
             ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
+
+          $iscc = Find-ISCC
           if (-not $iscc) {
             choco install innosetup -y --no-progress
-            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            $iscc = Find-ISCC
           }
+          if (-not $iscc) {
+            throw "Inno Setup compiler (ISCC.exe) could not be found."
+          }
+
+          $outputDir = "$env:GITHUB_WORKSPACE\output"
+          New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+          $baseName = "Ardour-$safeVersion-win64-setup"
 
           $issContent = @"
           [Setup]
-          AppId={{8A7B3E21-4C9D-4F1A-9B2E-ARDOURWIN64}
+          AppId={{8A7B3E21-4C9D-4F1A-9B2E-4A72646F7572}
           AppName=Ardour
-          AppVersion=9.11
+          AppVersion=$version
+          AppVerName=Ardour $version
           AppPublisher=Ardour Community
+          AppPublisherURL=https://ardour.org/
+          AppSupportURL=https://discourse.ardour.org/
+          VersionInfoVersion=$winVersion
           DefaultDirName={autopf}\Ardour
           DefaultGroupName=Ardour
+          DisableProgramGroupPage=auto
+          PrivilegesRequiredOverridesAllowed=dialog
           ArchitecturesAllowed=x64compatible
           ArchitecturesInstallIn64BitMode=x64compatible
-          OutputDir=$env:GITHUB_WORKSPACE\output
-          OutputBaseFilename=Ardour-9.11-win64-setup
-          Compression=lzma2/normal
+          ChangesAssociations=yes
+          OutputDir=$outputDir
+          OutputBaseFilename=$baseName
+          Compression=lzma2/ultra64
           SolidCompression=yes
+          LZMAUseSeparateProcess=yes
           WizardStyle=modern
           $iconDirective
+          $licenseDirective
           UninstallDisplayIcon={app}\lib\$relLib\$exeName
 
           [Languages]
@@ -151,6 +369,7 @@ jobs:
 
           [Tasks]
           Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+          Name: "associate"; Description: "Associate .ardour session files with Ardour"; GroupDescription: "{cm:AdditionalIcons}"
 
           [Files]
           Source: "$env:GITHUB_WORKSPACE\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -159,14 +378,43 @@ jobs:
           Name: "{group}\Ardour"; Filename: "{app}\lib\$relLib\$exeName"; WorkingDir: "{app}\lib\$relLib"; IconFilename: "{app}\lib\$relLib\$exeName"
           Name: "{group}\Uninstall Ardour"; Filename: "{uninstallexe}"
           Name: "{autodesktop}\Ardour"; Filename: "{app}\lib\$relLib\$exeName"; WorkingDir: "{app}\lib\$relLib"; IconFilename: "{app}\lib\$relLib\$exeName"; Tasks: desktopicon
+
+          [Registry]
+          Root: HKA; Subkey: "Software\Classes\.ardour"; ValueType: string; ValueName: ""; ValueData: "Ardour.Session"; Flags: uninsdeletevalue; Tasks: associate
+          Root: HKA; Subkey: "Software\Classes\Ardour.Session"; ValueType: string; ValueName: ""; ValueData: "Ardour Session"; Flags: uninsdeletekey; Tasks: associate
+          Root: HKA; Subkey: "Software\Classes\Ardour.Session\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\lib\$relLib\$exeName,0"; Tasks: associate
+          Root: HKA; Subkey: "Software\Classes\Ardour.Session\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\lib\$relLib\$exeName"" ""%1"""; Tasks: associate
+
+          [Run]
+          Filename: "{app}\lib\$relLib\$exeName"; Description: "{cm:LaunchProgram,Ardour}"; WorkingDir: "{app}\lib\$relLib"; Flags: nowait postinstall skipifsilent
           "@
 
-          Set-Content -Path "$env:GITHUB_WORKSPACE\ardour.iss" -Value $issContent
-          & $iscc "$env:WORKSPACE\ardour.iss"
+          $issPath = "$env:GITHUB_WORKSPACE\ardour.iss"
+          Set-Content -Path $issPath -Value $issContent -Encoding utf8BOM
+          & $iscc $issPath
 
-      - name: Upload Installer Artifact
-        uses: actions/upload-artifact@v4
+          $installerPath = "$outputDir\$baseName.exe"
+          if (-not (Test-Path $installerPath)) {
+            throw "Expected installer was not created at $installerPath"
+          }
+
+          $hash = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeMB = [math]::Round((Get-Item $installerPath).Length / 1MB, 2)
+          Set-Content -Path "$installerPath.sha256" -Value "$hash  $baseName.exe" -Encoding ascii
+
+          @"
+          ## Ardour $version Windows x64 Build Summary
+          - **Installer:** ``$baseName.exe`` ($sizeMB MB)
+          - **Executable:** ``lib/$relLib/$exeName``
+          - **SHA-256:** ``$hash``
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          "installer_path=$installerPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v7
         with:
-          name: Ardour-9.11-win64-installer
-          path: output/Ardour-9.11-win64-setup.exe
+          path: ${{ steps.installer.outputs.installer_path }}
+          archive: false
+          if-no-files-found: error
           retention-days: 30
