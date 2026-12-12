@@ -1,0 +1,159 @@
+name: Build Ardour 9.11 Windows x64 Installer
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-installer:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Disable Defender Realtime Monitoring
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-MpPreference -DisableRealtimeMonitoring $true
+
+      - name: Checkout Ardour 9.11
+        uses: actions/checkout@v4
+        with:
+          repository: Ardour/ardour
+          ref: '9.11'
+          path: src
+          fetch-depth: 0
+
+      - name: Setup MSYS2 MINGW64 Toolchain and Dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          cache: true
+          install: >-
+            git make pkgconf unzip python
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-aubio
+            mingw-w64-x86_64-boost
+            mingw-w64-x86_64-cairomm
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-curl
+            mingw-w64-x86_64-fftw
+            mingw-w64-x86_64-glib2
+            mingw-w64-x86_64-glibmm
+            mingw-w64-x86_64-gtk2
+            mingw-w64-x86_64-gtkmm
+            mingw-w64-x86_64-hidapi
+            mingw-w64-x86_64-jack2
+            mingw-w64-x86_64-libarchive
+            mingw-w64-x86_64-liblo
+            mingw-w64-x86_64-lrdf
+            mingw-w64-x86_64-libsndfile
+            mingw-w64-x86_64-libusb
+            mingw-w64-x86_64-libwebsockets
+            mingw-w64-x86_64-libxml2
+            mingw-w64-x86_64-lilv
+            mingw-w64-x86_64-pangomm
+            mingw-w64-x86_64-portaudio
+            mingw-w64-x86_64-raptor2
+            mingw-w64-x86_64-rubberband
+            mingw-w64-x86_64-serd
+            mingw-w64-x86_64-sord
+            mingw-w64-x86_64-sratom
+            mingw-w64-x86_64-taglib
+            mingw-w64-x86_64-vamp-plugin-sdk
+
+      - name: Configure Compile and Stage Ardour
+        working-directory: src
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(cygpath -m "$GITHUB_WORKSPACE/stage")"
+          python3 ./waf configure \
+            --prefix="$STAGE_DIR" \
+            --dist-target=mingw \
+            --check-c-compiler=gcc \
+            --check-cxx-compiler=g++ \
+            --configdir=share \
+            --with-backends=jack,portaudio,dummy \
+            --no-execstack \
+            --no-dr-mingw \
+            --optimize \
+            --cxx17 \
+            --ptformat
+          python3 ./waf -j"$(nproc)"
+          python3 ./waf install
+
+      - name: Bundle Runtime Libraries and Assets
+        id: bundle
+        working-directory: src
+        run: |
+          set -euo pipefail
+          STAGE="$GITHUB_WORKSPACE/stage"
+          APP_LIB=$(find "$STAGE/lib" -maxdepth 1 -type d -name "ardour*" | head -n 1)
+
+          cp -f /mingw64/bin/*.dll "$APP_LIB/"
+          mkdir -p "$APP_LIB/fst"
+          find build/libs/fst -name "*.exe" -exec cp -f {} "$APP_LIB/fst/" \; 2>/dev/null || true
+
+          mkdir -p "$STAGE/lib/gdk-pixbuf-2.0" "$STAGE/etc/fonts" "$STAGE/share/glib-2.0/schemas"
+          cp -r /mingw64/lib/gdk-pixbuf-2.0/* "$STAGE/lib/gdk-pixbuf-2.0/" 2>/dev/null || true
+          cp -r /mingw64/etc/fonts/* "$STAGE/etc/fonts/" 2>/dev/null || true
+          cp -r /mingw64/share/glib-2.0/schemas/* "$STAGE/share/glib-2.0/schemas/" 2>/dev/null || true
+
+          EXE_NAME=$(basename "$(find "$APP_LIB" -maxdepth 1 -name "ardour-*.exe" | head -n 1)")
+          REL_LIB=$(basename "$APP_LIB")
+
+          echo "exe_name=$EXE_NAME" >> "$GITHUB_OUTPUT"
+          echo "rel_lib=$REL_LIB" >> "$GITHUB_OUTPUT"
+
+      - name: Build Windows Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $relLib = "${{ steps.bundle.outputs.rel_lib }}"
+          $exeName = "${{ steps.bundle.outputs.exe_name }}"
+          $iconPath = "$env:GITHUB_WORKSPACE\src\gtk2_ardour\icons\ardour-app-icon.ico"
+
+          $issContent = @"
+          [Setup]
+          AppId={{8A7B3E21-4C9D-4F1A-9B2E-ARDOURWIN64}
+          AppName=Ardour
+          AppVersion=9.11
+          AppPublisher=Ardour Community
+          DefaultDirName={autopf}\Ardour
+          DefaultGroupName=Ardour
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          OutputDir=$env:GITHUB_WORKSPACE\output
+          OutputBaseFilename=Ardour-9.11-win64-setup
+          Compression=lzma2/normal
+          SolidCompression=yes
+          WizardStyle=modern
+          SetupIconFile=$iconPath
+          UninstallDisplayIcon={app}\lib\$relLib\$exeName
+
+          [Languages]
+          Name: "english"; MessagesFile: "compiler:Default.isl"
+
+          [Tasks]
+          Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+          [Files]
+          Source: "$env:GITHUB_WORKSPACE\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{group}\Ardour"; Filename: "{app}\lib\$relLib\$exeName"; WorkingDir: "{app}\lib\$relLib"; IconFilename: "{app}\lib\$relLib\$exeName"
+          Name: "{group}\Uninstall Ardour"; Filename: "{uninstallexe}"
+          Name: "{autodesktop}\Ardour"; Filename: "{app}\lib\$relLib\$exeName"; WorkingDir: "{app}\lib\$relLib"; IconFilename: "{app}\lib\$relLib\$exeName"; Tasks: desktopicon
+          "@
+
+          Set-Content -Path "$env:GITHUB_WORKSPACE\ardour.iss" -Value $issContent
+          iscc "$env:GITHUB_WORKSPACE\ardour.iss"
+
+      - name: Upload Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ardour-9.11-win64-installer
+          path: output/Ardour-9.11-win64-setup.exe
+          retention-days: 30
