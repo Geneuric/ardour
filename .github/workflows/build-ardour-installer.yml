@@ -33,13 +33,18 @@ jobs:
         shell: msys2 {0}
 
     steps:
-      - name: Optimize Windows Defender for Build Paths
+      - name: Prepare Windows Environment and Defender Exclusions
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          foreach ($dir in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, 'C:\msys64')) {
-            try { Add-MpPreference -ExclusionPath $dir -ErrorAction Stop }
-            catch { Write-Warning "Could not add Defender exclusion for ${dir}: $($_.Exception.Message)" }
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+          foreach ($dir in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP)) {
+            if ($dir) {
+              try { Add-MpPreference -ExclusionPath $dir -ErrorAction Stop }
+              catch { Write-Warning "Could not add Defender exclusion for ${dir}: $($_.Exception.Message)" }
+            }
           }
           try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop }
           catch { Write-Warning "Could not disable Defender realtime monitoring (non-fatal): $($_.Exception.Message)" }
@@ -55,7 +60,6 @@ jobs:
           persist-credentials: false
 
       - name: Setup MSYS2 UCRT64 Toolchain and Dependencies
-        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -63,7 +67,6 @@ jobs:
           cache: true
           install: >-
             git
-            unzip
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-python
@@ -83,14 +86,17 @@ jobs:
             mingw-w64-ucrt-x86_64-libarchive
             mingw-w64-ucrt-x86_64-libjpeg-turbo
             mingw-w64-ucrt-x86_64-liblo
+            mingw-w64-ucrt-x86_64-libsamplerate
             mingw-w64-ucrt-x86_64-libsndfile
             mingw-w64-ucrt-x86_64-libusb
             mingw-w64-ucrt-x86_64-libwebsockets
             mingw-w64-ucrt-x86_64-libxml2
             mingw-w64-ucrt-x86_64-lilv
             mingw-w64-ucrt-x86_64-lrdf
+            mingw-w64-ucrt-x86_64-lv2
             mingw-w64-ucrt-x86_64-pangomm
             mingw-w64-ucrt-x86_64-portaudio
+            mingw-w64-ucrt-x86_64-raptor
             mingw-w64-ucrt-x86_64-rubberband
             mingw-w64-ucrt-x86_64-serd
             mingw-w64-ucrt-x86_64-sord
@@ -103,7 +109,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .ccache
-          key: ccache-ucrt64-ardour-${{ env.ARDOUR_REF }}-${{ github.run_id }}
+          key: ccache-ucrt64-ardour-${{ env.ARDOUR_REF }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ccache-ucrt64-ardour-${{ env.ARDOUR_REF }}-
             ccache-ucrt64-ardour-
@@ -116,8 +122,10 @@ jobs:
           set -euo pipefail
 
           STAGE_DIR="$(cygpath -m "$GITHUB_WORKSPACE/stage")"
-          export PKG_CONFIG="/ucrt64/bin/pkg-config"
-          export WINRC="/ucrt64/bin/windres"
+
+          # Leave PKG_CONFIG and WINRC unset so native Win32 Python/Waf resolves
+          # .exe binaries via PATH + PATHEXT without MSYS2 stripping .exe.
+          unset PKG_CONFIG WINRC CC CXX
 
           if [[ "$ENABLE_CCACHE" == "true" ]]; then
             export CCACHE_DIR="$(cygpath -m "$GITHUB_WORKSPACE/.ccache")"
@@ -128,30 +136,46 @@ jobs:
             ccache --zero-stats
           fi
 
-          # Preserve -mstackrealign (required for 3rd-party Windows VST2/VST3 ABI safety)
-          # Include raptor2 only if lrdf.pc does not already provide it
+          # Verify every build tool resolves inside /ucrt64/ (not /usr/bin)
+          for tool in gcc g++ pkg-config windres msgfmt; do
+            tool_path="$(command -v "$tool" || true)"
+            echo "$tool -> $tool_path"
+            if [[ -z "$tool_path" || "$tool_path" != /ucrt64/* ]]; then
+              echo "::error::Expected $tool inside /ucrt64/, got: '${tool_path}'"
+              exit 1
+            fi
+          done
+
+          # Preserve -mstackrealign (required for 3rd-party Windows VST2/VST3 ABI safety).
+          # Convert any extra include path with cygpath -m for native Win32 GCC.
           EXTRA_INC=""
-          if ! pkg-config --cflags lrdf | grep -q "raptor2"; then
-            EXTRA_INC=" -I/ucrt64/include/raptor2"
+          LRDF_CFLAGS="$(pkg-config --cflags lrdf)"
+          if [[ "$LRDF_CFLAGS" != *raptor2* ]]; then
+            EXTRA_INC=" -I$(cygpath -m /ucrt64/include/raptor2)"
           fi
 
-          CFLAGS="-mstackrealign${EXTRA_INC}" \
-          CXXFLAGS="-mstackrealign${EXTRA_INC}" \
-          python3 ./waf configure \
-            --prefix="$STAGE_DIR" \
-            --dist-target=mingw \
-            --keepflags \
-            --check-c-compiler=gcc \
-            --check-cxx-compiler=g++ \
-            --configdir=share \
-            --with-backends=jack,portaudio,dummy \
-            --no-dr-mingw \
-            --optimize \
-            --cxx17 \
-            --ptformat
+          if ! CFLAGS="-mstackrealign${EXTRA_INC}" \
+               CXXFLAGS="-mstackrealign${EXTRA_INC}" \
+               python3 ./waf configure \
+                 --prefix="$STAGE_DIR" \
+                 --dist-target=mingw \
+                 --keepflags \
+                 --check-c-compiler=gcc \
+                 --check-cxx-compiler=g++ \
+                 --configdir=share \
+                 --with-backends=jack,portaudio,dummy \
+                 --no-dr-mingw \
+                 --optimize \
+                 --cxx17 \
+                 --ptformat; then
+            echo "::group::build/config.log (tail)"
+            tail -n 100 build/config.log 2>/dev/null || true
+            echo "::endgroup::"
+            exit 1
+          fi
 
           python3 ./waf -j"$(nproc)"
-          python3 ./waf i18n
+          python3 ./waf i18n_mo
           python3 ./waf install
 
           if [[ "$ENABLE_CCACHE" == "true" ]]; then
@@ -165,17 +189,22 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
 
+          DLL_LIST="$(mktemp)"
+          RAW_NTLDD="$(mktemp)"
+          AUDIT_OUT="$(mktemp)"
+          trap 'rm -f "$DLL_LIST" "$RAW_NTLDD" "$AUDIT_OUT"' EXIT
+
           STAGE="$(cygpath -u "$GITHUB_WORKSPACE/stage")"
           UCRT_WIN="$(cygpath -m /ucrt64)"
           UCRT_WIN_LOWER="${UCRT_WIN,,}"
 
           # 1. Locate staged Ardour lib directory and main versioned executable
-          APP_LIB_MATCHES=("$STAGE"/lib/ardour*)
+          APP_LIB_MATCHES=("$STAGE"/lib/ardour*/)
           if [[ ${#APP_LIB_MATCHES[@]} -eq 0 ]]; then
             echo "::error::Could not find staged lib/ardour* directory under $STAGE/lib"
             exit 1
           fi
-          APP_LIB="${APP_LIB_MATCHES[0]}"
+          APP_LIB="${APP_LIB_MATCHES[0]%/}"
 
           EXE_MATCHES=("$APP_LIB"/ardour-[0-9]*.exe)
           if [[ ${#EXE_MATCHES[@]} -eq 0 ]]; then
@@ -187,7 +216,7 @@ jobs:
           REL_LIB="$(basename "$APP_LIB")"
           echo "Detected main executable: $REL_LIB/$EXE_NAME"
 
-          # 2. Ensure VST/FST scanners sit next to DLLs in $APP_LIB if not already installed
+          # 2. Ensure VST/FST scanner binaries sit beside DLLs in $APP_LIB
           if [[ -d build/libs/fst ]]; then
             while IFS= read -r -d '' scanner; do
               base="$(basename "$scanner")"
@@ -197,7 +226,7 @@ jobs:
             done < <(find build/libs/fst -maxdepth 2 -type f -name '*.exe' -print0)
           fi
 
-          # 3. Bundle GLib spawn helpers (required on Windows for VST scanning & subprocesses)
+          # 3. Bundle GLib Win32 spawn helpers (required for VST scanning & subprocesses)
           for helper in gspawn-win64-helper.exe gspawn-win64-helper-console.exe; do
             if [[ -f "/ucrt64/bin/$helper" ]]; then
               cp -f "/ucrt64/bin/$helper" "$APP_LIB/"
@@ -206,36 +235,63 @@ jobs:
             fi
           done
 
-          # 4. Stage gdk-pixbuf loaders, fontconfig, and compiled GLib schemas inside $APP_LIB
-          #    (GLib resolves its Win32 prefix to $APP_LIB because its last segment is ardour*, not bin/lib)
-          PIXBUF_ABI="$(basename "$(find /ucrt64/lib/gdk-pixbuf-2.0 -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)")"
-          PIXBUF_DST="$APP_LIB/lib/gdk-pixbuf-2.0/$PIXBUF_ABI"
-          mkdir -p "$PIXBUF_DST/loaders" "$APP_LIB/etc/fonts" "$STAGE/etc/fonts" "$APP_LIB/share/glib-2.0/schemas"
+          # 4. Stage gdk-pixbuf loaders (if external), fontconfig, compiled schemas, and CA bundle
+          #    GLib/Fontconfig resolve their Win32 prefix to $APP_LIB because its tail is ardour*, not bin/lib
+          PIXBUF_DIRS=(/ucrt64/lib/gdk-pixbuf-2.0/*/)
+          if [[ ${#PIXBUF_DIRS[@]} -gt 0 ]]; then
+            PIXBUF_ABI="$(basename "${PIXBUF_DIRS[-1]%/}")"
+            PIXBUF_SRC="/ucrt64/lib/gdk-pixbuf-2.0/$PIXBUF_ABI"
+            PIXBUF_DST="$APP_LIB/lib/gdk-pixbuf-2.0/$PIXBUF_ABI"
+            LOADER_DLLS=("$PIXBUF_SRC"/loaders/*.dll)
+            if [[ ${#LOADER_DLLS[@]} -gt 0 ]]; then
+              mkdir -p "$PIXBUF_DST/loaders"
+              cp -f "${LOADER_DLLS[@]}" "$PIXBUF_DST/loaders/"
+              GDK_PIXBUF_MODULEDIR="$(cygpath -m "$PIXBUF_SRC/loaders")" \
+                /ucrt64/bin/gdk-pixbuf-query-loaders \
+                | tr -d '\r' \
+                | sed -E '/\.dll"$/ { s#\\+#/#g; s#/+#/#g; s#^"[^"]*/(lib/gdk-pixbuf-2\.0/[^"]+)"$#"\1"#; }' \
+                > "$PIXBUF_DST/loaders.cache"
+            else
+              echo "gdk-pixbuf loaders are built-in (no external loader DLLs to copy)."
+            fi
+          fi
 
-          cp -f /ucrt64/lib/gdk-pixbuf-2.0/"$PIXBUF_ABI"/loaders/*.dll "$PIXBUF_DST/loaders/"
-          GDK_PIXBUF_MODULEDIR="/ucrt64/lib/gdk-pixbuf-2.0/$PIXBUF_ABI/loaders" \
-            /ucrt64/bin/gdk-pixbuf-query-loaders \
-            | sed -E 's#\\#/#g; s#"[^"]*/(lib/gdk-pixbuf-2\.0/[^"]+)"#"\1"#g' \
-            > "$PIXBUF_DST/loaders.cache"
+          if [[ -d /ucrt64/etc/fonts ]]; then
+            mkdir -p "$APP_LIB/etc/fonts" "$STAGE/etc/fonts"
+            cp -rf /ucrt64/etc/fonts/. "$APP_LIB/etc/fonts/"
+            cp -rf /ucrt64/etc/fonts/. "$STAGE/etc/fonts/"
+          fi
 
-          cp -rf /ucrt64/etc/fonts/. "$APP_LIB/etc/fonts/"
-          cp -rf /ucrt64/etc/fonts/. "$STAGE/etc/fonts/"
+          if [[ -d /ucrt64/share/glib-2.0/schemas ]]; then
+            mkdir -p "$APP_LIB/share/glib-2.0/schemas"
+            cp -rf /ucrt64/share/glib-2.0/schemas/. "$APP_LIB/share/glib-2.0/schemas/"
+            /ucrt64/bin/glib-compile-schemas "$APP_LIB/share/glib-2.0/schemas"
+          fi
 
-          cp -rf /ucrt64/share/glib-2.0/schemas/. "$APP_LIB/share/glib-2.0/schemas/"
-          /ucrt64/bin/glib-compile-schemas "$APP_LIB/share/glib-2.0/schemas"
-
-          # Bundle OpenSSL CA bundle as fallback for libwebsockets/OpenSSL consumers
           if [[ -f /ucrt64/etc/ssl/certs/ca-bundle.crt ]]; then
             mkdir -p "$APP_LIB/etc/ssl/certs"
             cp -f /ucrt64/etc/ssl/certs/ca-bundle.crt "$APP_LIB/etc/ssl/certs/"
           fi
 
-          # 5. Compute exact transitive UCRT64 DLL closure via ntldd across ALL staged binaries
-          mapfile -t STAGED_BINS < <(find "$STAGE" -type f \( -iname '*.exe' -o -iname '*.dll' \))
+          # 5. Compute exact transitive UCRT64 DLL closure across ALL staged binaries
+          mapfile -t STAGED_BINS < <(find "$STAGE" -type f \( -iname '*.exe' -o -iname '*.dll' \) | sort)
+          if [[ ${#STAGED_BINS[@]} -eq 0 ]]; then
+            echo "::error::No staged .exe or .dll binaries found under $STAGE"
+            exit 1
+          fi
           echo "Scanning ${#STAGED_BINS[@]} staged binaries for UCRT64 DLL dependencies..."
 
-          DLL_LIST="$(mktemp)"
-          PATH="$APP_LIB:/ucrt64/bin:$PATH" ntldd -R "${STAGED_BINS[@]}" 2>/dev/null \
+          for bin in "${STAGED_BINS[@]}"; do
+            win_bin="$(cygpath -m "$bin")"
+            PATH="$APP_LIB:/ucrt64/bin:$PATH" /ucrt64/bin/ntldd -R "$win_bin" >> "$RAW_NTLDD" || true
+          done
+
+          if ! grep -q '=>' "$RAW_NTLDD"; then
+            echo "::error::ntldd produced no dependency output during bundling."
+            exit 1
+          fi
+
+          tr -d '\r' < "$RAW_NTLDD" \
             | awk '/=>/ { sub(/^.*=>[ \t]+/, ""); sub(/[ \t]+\(0x.*$/, ""); print }' \
             | tr '\\' '/' \
             | while IFS= read -r dll_path; do
@@ -253,25 +309,37 @@ jobs:
               COPIED_COUNT=$((COPIED_COUNT + 1))
             fi
           done < "$DLL_LIST"
-          rm -f "$DLL_LIST"
           echo "Bundled $COPIED_COUNT required UCRT64 runtime DLLs."
 
-          # 6. Strip unneeded symbols & clean any static/dev files
+          # 6. Remove static/libtool dev files and strip unneeded symbols
           find "$STAGE" -type f \( -iname '*.a' -o -iname '*.la' \) -delete
-          find "$STAGE" -type f \( -iname '*.exe' -o -iname '*.dll' \) -exec strip --strip-unneeded {} + 2>/dev/null || true
+          find "$STAGE" -type f \( -iname '*.exe' -o -iname '*.dll' \) -exec chmod u+w {} +
+          find "$STAGE" -type f \( -iname '*.exe' -o -iname '*.dll' \) -exec /ucrt64/bin/strip --strip-unneeded {} +
 
-          # 7. Audit DLL closure WITHOUT /ucrt64/bin on PATH to catch missing DLLs in CI
+          # 7. Audit EVERY staged binary WITHOUT /ucrt64/bin on PATH
           WIN_SYS32="$(cygpath -u "$SYSTEMROOT/System32")"
+          for bin in "${STAGED_BINS[@]}"; do
+            win_bin="$(cygpath -m "$bin")"
+            PATH="$APP_LIB:$WIN_SYS32" /ucrt64/bin/ntldd -R "$win_bin" >> "$AUDIT_OUT" || true
+          done
+
+          if ! grep -q '=>' "$AUDIT_OUT"; then
+            echo "::error::Post-bundle ntldd audit failed to produce output."
+            exit 1
+          fi
+
           MISSING_DLLS="$(
-            PATH="$APP_LIB:$WIN_SYS32" ntldd -R "$APP_LIB/$EXE_NAME" 2>/dev/null \
+            tr -d '\r' < "$AUDIT_OUT" \
               | grep -i 'not found' \
-              | grep -viE 'api-ms-win-|ext-ms-win-|libjack64\.dll' || true
+              | grep -viE 'api-ms-win-|ext-ms-win-|libjack64\.dll' \
+              | sort -u || true
           )"
           if [[ -n "$MISSING_DLLS" ]]; then
-            echo "::error::Unresolved DLL dependencies detected in $EXE_NAME:"
+            echo "::error::Unresolved DLL dependencies detected:"
             echo "$MISSING_DLLS"
             exit 1
           fi
+          echo "Post-bundle DLL closure audit passed across all ${#STAGED_BINS[@]} binaries."
 
           {
             echo "exe_name=$EXE_NAME"
@@ -294,12 +362,19 @@ jobs:
           $relLib = $env:REL_LIB
           $exeName = $env:EXE_NAME
 
-          # Compute valid numeric X.Y.Z.W VersionInfoVersion for Windows PE metadata
-          $verNums = [regex]::Matches($version, '\d+') | ForEach-Object { [int]$_.Value }
+          # Extract valid 4-part Windows PE version (each field 0..65535), preferring versioned exe name
+          $verSource = if ($exeName -match 'ardour-(\d+(?:\.\d+)*)') { $Matches[1] } else { $version }
+          $verNums = @(
+            [regex]::Matches($verSource, '\d+') |
+              Select-Object -First 4 |
+              ForEach-Object {
+                $val = 0L
+                if ([int64]::TryParse($_.Value, [ref]$val)) { [math]::Min([math]::Max($val, 0), 65535) } else { 0 }
+              }
+          )
           while ($verNums.Count -lt 4) { $verNums += 0 }
           $winVersion = ($verNums[0..3] -join '.')
 
-          # Prefer Ardour's official application icon before falling back
           $preferredIcons = @(
             "$env:GITHUB_WORKSPACE\src\gtk2_ardour\icons\ardour_icon_tango.ico",
             "$env:GITHUB_WORKSPACE\src\tools\x-win\ardour.ico"
@@ -406,14 +481,17 @@ jobs:
           ## Ardour $version Windows x64 Build Summary
           - **Installer:** ``$baseName.exe`` ($sizeMB MB)
           - **Executable:** ``lib/$relLib/$exeName``
+          - **PE Version:** ``$winVersion``
           - **SHA-256:** ``$hash``
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
           "installer_path=$installerPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "installer_name=$baseName.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v7
         with:
+          name: ${{ steps.installer.outputs.installer_name }}
           path: ${{ steps.installer.outputs.installer_path }}
           archive: false
           if-no-files-found: error
